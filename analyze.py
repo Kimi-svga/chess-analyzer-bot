@@ -34,6 +34,7 @@ def is_sacrifice(board, move, engine, limit):
     """
     Проверка жертвы: после хода у соперника есть взятие,
     но движок всё равно оценивает позицию ходившего не хуже +45 cp.
+    Доска ДО хода; функция сама делает push/pop.
     """
     board.push(move)
     try:
@@ -70,16 +71,28 @@ def analyze_pgn(pgn_text: str, time_per_move: float = 0.3) -> dict:
             side = "белые" if i % 2 == 0 else "чёрные"
             move_num = i // 2 + 1
 
-            # Оценка ДО хода
+            # 1. SAN до хода
+            san = board.san(move)
+
+            # 2. Оценка ДО хода
             info_before = engine.analyse(board, limit)
             best_score = info_before["score"].relative.score(mate_score=10000)
             best_move = info_before.get("pv", [None])[0]
 
-            # Делаем ход
-            board.push(move)
-            san = board.san(move) if not board.is_game_over() else str(move)
+            # 3. SAN лучшего хода до push
+            best_san = None
+            if best_move and best_move in board.legal_moves:
+                best_san = board.san(best_move)
 
-            # Оценка ПОСЛЕ хода
+            # 4. Проверка жертвы до push (функция сама push/pop)
+            sac = False
+            if move != best_move:
+                sac = is_sacrifice(board, move, engine, limit)
+
+            # 5. Применяем ход
+            board.push(move)
+
+            # 6. Оценка ПОСЛЕ хода
             info_after = engine.analyse(board, limit)
             played_score = info_after["score"].relative.score(mate_score=10000)
 
@@ -88,11 +101,6 @@ def analyze_pgn(pgn_text: str, time_per_move: float = 0.3) -> dict:
             cp_loss = max(0, c_best - c_played)
 
             is_best = (move == best_move) or (cp_loss <= 10)
-
-            # Проверка жертвы (нужно откатить до хода)
-            board.pop()
-            sac = is_sacrifice(board, move, engine, limit) if not is_best else False
-            board.push(move)
 
             label, brilliant = classify_move(cp_loss, is_best, sac, played_score or 0)
 
@@ -105,9 +113,7 @@ def analyze_pgn(pgn_text: str, time_per_move: float = 0.3) -> dict:
                 "label": label,
                 "is_brilliant": brilliant,
                 "eval_after": played_score,
-                "best_move": board.san(best_move)
-                if best_move and best_move in board.legal_moves
-                else None,
+                "best_move": best_san,
             })
     finally:
         engine.quit()
@@ -127,15 +133,12 @@ def analyze_pgn(pgn_text: str, time_per_move: float = 0.3) -> dict:
             "blunder": count(side, ["?? Зевок"]),
         }
 
-    # Лучшие моменты: блестящие + отличные
     highlights = [r for r in results if r["label"] in ("!! Блестящий", "! Отличный")]
     highlights.sort(key=lambda r: (r["is_brilliant"], -r["cp_loss"]), reverse=True)
 
-    # Худшие моменты: зевки + ошибки
     lowlights = [r for r in results if r["label"] in ("?? Зевок", "? Ошибка")]
     lowlights.sort(key=lambda r: r["cp_loss"], reverse=True)
 
-    # Статистика по стадиям
     total = len(results)
     phases = {
         "opening": results[:min(20, total)],
