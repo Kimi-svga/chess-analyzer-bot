@@ -14,7 +14,10 @@ MISTAKE = 300
 
 
 def classify_move(cp_loss, is_best, is_sacrifice, eval_after):
-    """Возвращает (метка, флаг блестящего хода)"""
+    """
+    Классификация хода.
+    eval_after — оценка с точки зрения ходившего (до push).
+    """
     if is_sacrifice and (is_best or cp_loss <= 20) and eval_after >= 45:
         return "!! Блестящий", True
     if is_best and cp_loss <= 10:
@@ -32,21 +35,25 @@ def classify_move(cp_loss, is_best, is_sacrifice, eval_after):
 
 def is_sacrifice(board, move, engine, limit):
     """
-    Проверка жертвы: после хода у соперника есть взятие,
-    но движок всё равно оценивает позицию ходившего не хуже +45 cp.
-    Доска ДО хода; функция сама делает push/pop.
+    Проверка жертвы.
+    Доска ДО хода. Использует root_moves=[move], чтобы оценить
+    позицию после этого хода с точки зрения ходившего.
     """
+    info = engine.analyse(board, limit, root_moves=[move])
+    pv = info.get("pv", [])
+    if not pv:
+        return False
+
+    # Оценка с точки зрения ходившего (доска ещё до хода)
+    score = info["score"].relative.score(mate_score=10000)
+    if score is None or score < 45:
+        return False
+
+    # Проверяем, что после нашего хода соперник может взять
     board.push(move)
     try:
-        info = engine.analyse(board, limit)
-        pv = info.get("pv", [])
-        if not pv:
-            return False
         reply = pv[0]
-        if not board.is_capture(reply):
-            return False
-        score = info["score"].relative.score(mate_score=10000)
-        return score is not None and score >= 45
+        return board.is_capture(reply)
     finally:
         board.pop()
 
@@ -71,38 +78,42 @@ def analyze_pgn(pgn_text: str, time_per_move: float = 0.3) -> dict:
             side = "белые" if i % 2 == 0 else "чёрные"
             move_num = i // 2 + 1
 
-            # 1. SAN до хода
+            # SAN до хода
             san = board.san(move)
 
-            # 2. Оценка ДО хода
+            # Оценка ДО хода (с точки зрения ходившего)
             info_before = engine.analyse(board, limit)
             best_score = info_before["score"].relative.score(mate_score=10000)
-            best_move = info_before.get("pv", [None])[0]
+            pv = info_before.get("pv", [])
+            best_move = pv[0] if pv else None
 
-            # 3. SAN лучшего хода до push
+            # SAN лучшего хода до push
             best_san = None
             if best_move and best_move in board.legal_moves:
                 best_san = board.san(best_move)
 
-            # 4. Проверка жертвы до push (функция сама push/pop)
-            sac = False
-            if move != best_move:
-                sac = is_sacrifice(board, move, engine, limit)
+            # Оценка сыгранного хода через root_moves
+            if best_move is not None and move == best_move:
+                played_score = best_score
+            else:
+                info_played = engine.analyse(board, limit, root_moves=[move])
+                played_score = info_played["score"].relative.score(mate_score=10000)
 
-            # 5. Применяем ход
-            board.push(move)
-
-            # 6. Оценка ПОСЛЕ хода
-            info_after = engine.analyse(board, limit)
-            played_score = info_after["score"].relative.score(mate_score=10000)
-
-            c_best = max(min(best_score or 0, 9900), -9900)
-            c_played = max(min(played_score or 0, 9900), -9900)
-            cp_loss = max(0, c_best - c_played)
+            bs = best_score if best_score is not None else 0
+            ps = played_score if played_score is not None else 0
+            cp_loss = max(0, bs - ps)
 
             is_best = (move == best_move) or (cp_loss <= 10)
 
-            label, brilliant = classify_move(cp_loss, is_best, sac, played_score or 0)
+            # Жертва — до push, только если не лучший
+            sac = False
+            if not is_best:
+                sac = is_sacrifice(board, move, engine, limit)
+
+            label, brilliant = classify_move(cp_loss, is_best, sac, ps)
+
+            # Применяем ход
+            board.push(move)
 
             results.append({
                 "ply": i + 1,
@@ -112,7 +123,7 @@ def analyze_pgn(pgn_text: str, time_per_move: float = 0.3) -> dict:
                 "cp_loss": cp_loss,
                 "label": label,
                 "is_brilliant": brilliant,
-                "eval_after": played_score,
+                "eval_after": ps,
                 "best_move": best_san,
             })
     finally:
