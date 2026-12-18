@@ -26,8 +26,9 @@ def welcome_text() -> str:
     return (
         "♟ <b>Шахматный анализатор партий</b>\n\n"
         "Я разбираю PGN-партии через Stockfish и показываю:\n"
-        "• классификацию каждого хода (!! Блестящий, ! Отличный, Best, Good, "
+        "• классификацию каждого хода (!! Блестящий, ! Отличный, Best, "
         "?! Неточность, ? Ошибка, ?? Зевок)\n"
+        "• точность и ACPL по шкале Lichess\n"
         "• лучшие и худшие моменты партии\n"
         "• статистику по дебюту, миттельшпилю и эндшпилю\n"
         "• подсказки, какой ход был лучше\n\n"
@@ -71,18 +72,34 @@ def format_report(result: dict) -> str:
     lines = [
         f"📊 <b>Разбор завершён</b> · {result['moves_count']} ходов",
         "",
+    ]
+
+    # Точность и ACPL (Lichess-метрики)
+    acc = result.get("accuracy")
+    if acc and "white" in acc:
+        lines.append(
+            f"🎯 <b>Точность:</b> ⚪ {acc['white']}%  ⚫ {acc['black']}%"
+        )
+    acpl = result.get("acpl")
+    if acpl and "white" in acpl:
+        lines.append(
+            f"📉 <b>ACPL:</b> ⚪ {acpl['white']} cp  ⚫ {acpl['black']} cp"
+        )
+    lines.append("")
+
+    lines.extend([
         "⚪ <b>Белые:</b>",
         f"  !! {s['белые']['brilliant']}  ! {s['белые']['great']}  "
-        f"Best {s['белые']['best']}  Good {s['белые']['good']}",
+        f"Best {s['белые']['best']}",
         f"  ?! {s['белые']['inaccuracy']}  ? {s['белые']['mistake']}  "
         f"?? {s['белые']['blunder']}",
         "",
         "⚫ <b>Чёрные:</b>",
         f"  !! {s['чёрные']['brilliant']}  ! {s['чёрные']['great']}  "
-        f"Best {s['чёрные']['best']}  Good {s['чёрные']['good']}",
+        f"Best {s['чёрные']['best']}",
         f"  ?! {s['чёрные']['inaccuracy']}  ? {s['чёрные']['mistake']}  "
         f"?? {s['чёрные']['blunder']}",
-    ]
+    ])
 
     if result["highlights"]:
         lines.append("")
@@ -98,17 +115,17 @@ def format_report(result: dict) -> str:
             side = "Белые" if l["side"] == "белые" else "Чёрные"
             best = f" (лучше: {l['best_move']})" if l["best_move"] else ""
             lines.append(
-                f"  {l['move_num']}. {side}: {l['san']}  -{l['cp_loss']} cp  "
-                f"{l['label']}{best}"
+                f"  {l['move_num']}. {side}: {l['san']}  "
+                f"-{l['wpl']}% WPL  {l['label']}{best}"
             )
 
     if result["phase_stats"]:
         lines.append("")
-        lines.append("📈 <b>Средняя потеря по стадиям:</b>")
+        lines.append("📈 <b>Средняя потеря Win% по стадиям:</b>")
         ru = {"opening": "Дебют", "middlegame": "Миттельшпиль", "endgame": "Эндшпиль"}
         for name, ps in result["phase_stats"].items():
             lines.append(
-                f"  {ru[name]}: {ps['avg_cp_loss']} cp/ход · {ps['blunders']} зевков"
+                f"  {ru[name]}: {ps['avg_wpl']}% WPL/ход · {ps['blunders']} зевков"
             )
 
     return "\n".join(lines)
@@ -181,4 +198,4 @@ def create_app() -> web.Application:
 
 if __name__ == "__main__":
     app = create_app()
-    web.run_app(app, host="0.0.0.0", port=PORT) 
+    web.run_app(app, host="0.0.0.0", port=PORT)
