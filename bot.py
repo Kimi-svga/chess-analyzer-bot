@@ -5,12 +5,19 @@ import os
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiohttp import web
 
 from analyze import analyze_pgn
 
 logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
+PORT = int(os.environ.get("PORT", 8080))
+WEBHOOK_HOST = os.environ.get("WEBHOOK_HOST", "").rstrip("/")
+WEBHOOK_PATH = "/webhook"
+WEBHOOK_URL = f"{WEBHOOK_HOST}{WEBHOOK_PATH}" if WEBHOOK_HOST else ""
+
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
@@ -142,9 +149,36 @@ async def handle_pgn(message: types.Message):
     await message.answer(format_report(result), parse_mode="HTML")
 
 
-async def main():
-    await dp.start_polling(bot)
+async def on_startup(app: web.Application):
+    if WEBHOOK_URL:
+        await bot.set_webhook(WEBHOOK_URL, drop_pending_updates=True)
+        logging.info("Webhook set to %s", WEBHOOK_URL)
+    else:
+        logging.warning("WEBHOOK_HOST не задан — вебхук не установлен")
+
+
+async def on_shutdown(app: web.Application):
+    await bot.delete_webhook()
+    await bot.session.close()
+
+
+async def health(request: web.Request):
+    return web.Response(text="ok")
+
+
+def create_app() -> web.Application:
+    app = web.Application()
+    app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
+    app.router.add_get("/", health)
+
+    handler = SimpleRequestHandler(dispatcher=dp, bot=bot)
+    handler.register(app, path=WEBHOOK_PATH)
+
+    setup_application(app, dp, bot=bot)
+    return app
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    app = create_app()
+    web.run_app(app, host="0.0.0.0", port=PORT) 
