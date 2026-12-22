@@ -1,20 +1,19 @@
-use std::io::{self, Read};
-use std::process::Command;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use pgn_reader::{BufferedReader, SanPlus, Skip, Visitor};
 use serde::Serialize;
-use shakmaty::{CastlingMode, Chess, Position};
 use shakmaty::fen::Fen;
-use suci::{Engine, Go, Position as SuciPosition};
+use shakmaty::{Chess, Position};
 
 const STOCKFISH_PATH: &str = "/usr/games/stockfish";
-const NODES_PER_MOVE: u64 = 120_000;
+const NODES_PER_MOVE: usize = 120_000;
 
 const WPL_INACCURACY: f64 = 10.0;
 const WPL_MISTAKE: f64 = 20.0;
 const WPL_BLUNDER: f64 = 30.0;
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct MoveAnalysis {
     ply: usize,
     move_num: usize,
@@ -46,24 +45,114 @@ struct Summary {
     all_moves: Vec<MoveAnalysis>,
 }
 
+struct UciEngine {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl UciEngine {
+    fn spawn(path: &str) -> io::Result<Self> {
+        let mut child = Command::new(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take().ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no stdin"))?;
+        let stdout = child.stdout.take().ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no stdout"))?;
+        let mut engine = UciEngine {
+            _child: child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        };
+        engine.send("uci")?;
+        engine.send("setoption name Hash value 128")?;
+        engine.send("setoption name Threads value 1")?;
+        engine.send("isready")?;
+        engine.wait_for("readyok")?;
+        Ok(engine)
+    }
+
+    fn send(&mut self, cmd: &str) -> io::Result<()> {
+        writeln!(self.stdin, "{}", cmd)?;
+        self.stdin.flush()
+    }
+
+    fn wait_for(&mut self, target: &str) -> io::Result<()> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.stdout.read_line(&mut line)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "engine closed stdout"));
+            }
+            if line.trim() == target {
+                return Ok(());
+            }
+        }
+    }
+
+    fn analyze(&mut self, fen: &str, nodes: usize) -> io::Result<(i32, Option<String>)> {
+        self.send(&format!("position fen {}", fen))?;
+        self.send(&format!("go nodes {}", nodes))?;
+
+        let mut cp: i32 = 0;
+        let mut line = String::new();
+
+        let best_move = loop {
+            line.clear();
+            let n = self.stdout.read_line(&mut line)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "engine closed stdout"));
+            }
+            let trimmed = line.trim();
+
+            if trimmed.starts_with("info") && trimmed.contains(" score ") {
+                if let Some(score_cp) = parse_score(trimmed) {
+                    cp = score_cp;
+                }
+            } else if let Some(move_str) = trimmed.strip_prefix("bestmove ") {
+                let parts: Vec<&str> = move_str.split_whitespace().collect();
+                break parts.first().map(|s| s.to_string());
+            }
+        };
+
+        Ok((cp, best_move))
+    }
+}
+
+fn parse_score(info_line: &str) -> Option<i32> {
+    let parts: Vec<&str> = info_line.split_whitespace().collect();
+    for (i, part) in parts.iter().enumerate() {
+        if *part == "score" && i + 1 < parts.len() {
+            match parts[i + 1] {
+                "cp" => {
+                    if i + 2 < parts.len() {
+                        return parts[i + 2].parse::<i32>().ok();
+                    }
+                }
+                "mate" => {
+                    if i + 2 < parts.len() {
+                        if let Ok(m) = parts[i + 2].parse::<i32>() {
+                            return Some(if m > 0 { 10000 - m * 10 } else { -10000 + m.abs() * 10 });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 struct Analyzer {
-    engine: Engine,
+    engine: UciEngine,
     pos: Chess,
     results: Vec<MoveAnalysis>,
 }
 
 impl Analyzer {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let mut engine = Engine::spawn(Command::new(STOCKFISH_PATH))?;
-        engine.set_option(&suci::SetOption {
-            name: "Hash".into(),
-            value: Some("128".into()),
-        })?;
-        engine.set_option(&suci::SetOption {
-            name: "Threads".into(),
-            value: Some("1".into()),
-        })?;
-        engine.wait_until_ready()?;
+        let engine = UciEngine::spawn(STOCKFISH_PATH)?;
         Ok(Analyzer {
             engine,
             pos: Chess::default(),
@@ -71,22 +160,8 @@ impl Analyzer {
         })
     }
 
-    fn analyze_position(&mut self, fen: &str) -> Result<(i32, Option<String>), Box<dyn std::error::Error>> {
-        let fen_obj = Fen::from_ascii(fen.as_bytes())?;
-        self.engine.set_position(&SuciPosition::Fen {
-            fen: fen_obj,
-            moves: Vec::new(),
-        })?;
-        let best = self.engine.go(&Go {
-            nodes: Some(NODES_PER_MOVE),
-            ..Default::default()
-        })?;
-        let cp = best.score.map(|s| match s {
-            suci::Score::Cp(v) => v,
-            suci::Score::Mate(m) => if m > 0 { 10000 - m * 10 } else { -10000 + m.abs() * 10 },
-        }).unwrap_or(0);
-        let best_uci = best.best_move.map(|m| m.to_string());
-        Ok((cp, best_uci))
+    fn analyze_position(&mut self, fen: &str) -> (i32, Option<String>) {
+        self.engine.analyze(fen, NODES_PER_MOVE).unwrap_or((0, None))
     }
 }
 
@@ -98,8 +173,10 @@ impl Visitor for Analyzer {
         self.results.clear();
     }
 
+    fn end_game(&mut self) {}
+
     fn begin_variation(&mut self) -> Skip {
-        Skip(true) // только mainline
+        Skip(true)
     }
 
     fn san(&mut self, san_plus: SanPlus) {
@@ -109,13 +186,16 @@ impl Visitor for Analyzer {
         let san_str = san_plus.to_string();
 
         let fen_before = Fen::from_position(self.pos.clone(), shakmaty::EnPassantMode::Legal).to_string();
-        let (best_cp, best_uci) = self.analyze_position(&fen_before).unwrap_or((0, None));
+        let (best_cp, best_uci) = self.analyze_position(&fen_before);
 
-        let mv = san_plus.san.to_move(&self.pos).expect("invalid move");
+        let mv = match san_plus.san.to_move(&self.pos) {
+            Ok(m) => m,
+            Err(_) => return,
+        };
         self.pos.play_unchecked(&mv);
 
         let fen_after = Fen::from_position(self.pos.clone(), shakmaty::EnPassantMode::Legal).to_string();
-        let (opp_cp, _) = self.analyze_position(&fen_after).unwrap_or((0, None));
+        let (opp_cp, _) = self.analyze_position(&fen_after);
         let played_cp = -opp_cp;
 
         let win_before = cp_to_win_percent(best_cp);
@@ -239,4 +319,4 @@ fn main() {
 
     let summary = build_summary(analyzer.results);
     println!("{}", serde_json::to_string(&summary).unwrap());
-} 
+}
