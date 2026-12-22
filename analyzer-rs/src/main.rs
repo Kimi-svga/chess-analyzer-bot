@@ -7,7 +7,7 @@ use shakmaty::fen::Fen;
 use shakmaty::{Chess, Position};
 
 const STOCKFISH_PATH: &str = "/usr/games/stockfish";
-const NODES_PER_MOVE: usize = 120_000;
+const NODES_PER_MOVE: usize = 30_000;
 
 const WPL_INACCURACY: f64 = 10.0;
 const WPL_MISTAKE: f64 = 20.0;
@@ -19,6 +19,7 @@ struct MoveAnalysis {
     move_num: usize,
     side: String,
     san: String,
+    fen: String,
     best_move: Option<String>,
     eval_cp: i32,
     wpl: f64,
@@ -148,6 +149,7 @@ struct Analyzer {
     engine: UciEngine,
     pos: Chess,
     results: Vec<MoveAnalysis>,
+    cached_after: Option<(i32, Option<String>)>,
 }
 
 impl Analyzer {
@@ -157,6 +159,7 @@ impl Analyzer {
             engine,
             pos: Chess::default(),
             results: Vec::new(),
+            cached_after: None,
         })
     }
 
@@ -171,6 +174,7 @@ impl Visitor for Analyzer {
     fn begin_game(&mut self) {
         self.pos = Chess::default();
         self.results.clear();
+        self.cached_after = None;
     }
 
     fn end_game(&mut self) {}
@@ -186,7 +190,10 @@ impl Visitor for Analyzer {
         let san_str = san_plus.to_string();
 
         let fen_before = Fen::from_position(self.pos.clone(), shakmaty::EnPassantMode::Legal).to_string();
-        let (best_cp, best_uci) = self.analyze_position(&fen_before);
+        let (best_cp, best_uci) = match self.cached_after.take() {
+            Some(cached) => cached,
+            None => self.analyze_position(&fen_before),
+        };
 
         let mv = match san_plus.san.to_move(&self.pos) {
             Ok(m) => m,
@@ -195,7 +202,8 @@ impl Visitor for Analyzer {
         self.pos.play_unchecked(&mv);
 
         let fen_after = Fen::from_position(self.pos.clone(), shakmaty::EnPassantMode::Legal).to_string();
-        let (opp_cp, _) = self.analyze_position(&fen_after);
+        let (opp_cp, best_uci_after) = self.analyze_position(&fen_after);
+        self.cached_after = Some((opp_cp, best_uci_after));
         let played_cp = -opp_cp;
 
         let win_before = cp_to_win_percent(best_cp);
@@ -211,6 +219,7 @@ impl Visitor for Analyzer {
             move_num,
             side: side.to_string(),
             san: san_str,
+            fen: fen_before,
             best_move: best_uci,
             eval_cp: if side == "белые" { played_cp } else { -played_cp },
             wpl,
