@@ -4,6 +4,8 @@ import logging
 import os
 import subprocess
 
+import chess
+
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -103,6 +105,16 @@ async def help_cmd(message: types.Message):
     )
 
 
+def uci_to_san(fen: str, uci: str) -> str:
+    """Конвертирует UCI-ход в SAN используя FEN позиции."""
+    try:
+        board = chess.Board(fen)
+        move = chess.Move.from_uci(uci)
+        return board.san(move)
+    except Exception:
+        return uci
+
+
 def format_report(result: dict) -> str:
     w = result["white"]
     b = result["black"]
@@ -111,7 +123,7 @@ def format_report(result: dict) -> str:
         f"📊 <b>Разбор завершён</b> · {result['moves_count']} ходов",
         f"⚙️ Ядро: <b>Rust</b> + Stockfish",
         "",
-        f"🎯 <b>Точность:</b> ⚪ {w['accuracy']}%  ⚫ {b['accuracy']}%",
+        f"🎯 <b>Точность:</b> ⚪ {round(w['accuracy'], 1)}%  ⚫ {round(b['accuracy'], 1)}%",
         "",
         "⚪ <b>Белые:</b>",
         f"  Best {w['best']}  ?! {w['inaccuracy']}  ? {w['mistake']}  ?? {w['blunder']}",
@@ -124,10 +136,13 @@ def format_report(result: dict) -> str:
         lines.append("")
         lines.append("💥 <b>Худшие моменты:</b>")
         for l in result["lowlights"]:
-            side = "Белые" if l["side"] == "белые" else "Чёрные"
-            best = f" (лучше: {l['best_move']})" if l["best_move"] else ""
+            is_black = l["side"] == "чёрные"
+            move_prefix = f"{l['move_num']}..." if is_black else f"{l['move_num']}."
+            side = "Чёрные" if is_black else "Белые"
+            best_san = uci_to_san(l["fen"], l["best_move"]) if l["best_move"] else None
+            best = f" (лучше: {best_san})" if best_san else ""
             lines.append(
-                f"  {l['move_num']}. {side}: {l['san']}  -{l['wpl']}% WPL  {l['label']}{best}"
+                f"  {move_prefix} {side}: {l['san']}  -{round(l['wpl'], 1)}% WPL  {l['label']}{best}"
             )
 
     return "\n".join(lines)
